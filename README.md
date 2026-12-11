@@ -351,8 +351,8 @@ jobs:
 |----------------------------------------|----------|-------------|
 | `CONTINUOUS_DEPLOYMENT_GH_APP_ID`      | ✅        | GitHub App ID used for CD repo pushes |
 | `CONTINUOUS_DEPLOYMENT_GH_APP_PRIVATE_KEY` | ✅     | GitHub App private key |
-| `ARGOCD_CA_CERT`                       | ❌        | PEM CA cert for ArgoCD endpoint |
-| `ARGOCD_USERNAME` / `ARGOCD_PASSWORD`  | ❌        | Fallback basic auth credentials |
+| `ARGOCD_CA_CERT`                       | ❌        | Leave unset when Argo CD has a public certificate (Let's Encrypt): it is checked against the runner's trusted authorities. Set it for a private authority, such as mkcert's on a local cluster: that authority's public certificate, as PEM. If it is set but did not sign Argo CD's certificate, the runner's trusted authorities are used instead. |
+| `ARGOCD_USERNAME` / `ARGOCD_PASSWORD`  | ❌        | Argo CD's login, when no `argocd_auth_token` is given. On a local k3s test cluster (a runner with `GOM_LOCAL_CLUSTER=true`) leave both unset: the admin password is read from the cluster's own secret store, the Secret `<cluster>-argocd-admin-secret` in the namespace the runner names in `GOM_LOCAL_SECRETS_NAMESPACE` (default `gom-local-secrets`). On AWS, Azure and Google Cloud they are needed. |
 
 
 ---
@@ -382,7 +382,7 @@ jobs:
 |--------|---------|---------|
 | [`actions/checkout`](https://github.com/actions/checkout) | `v4` | Checkout source, reusable, and CD repos |
 | [`actions/create-github-app-token`](https://github.com/actions/create-github-app-token) | `v2` | Generate GitHub App token for CD repo access |
-| [`gitopsmanager/detect-cloud`](https://github.com/gitopsmanager/detect-cloud) | `v1` | Detect cloud provider (AWS, Azure, GCP, unknown) |
+| [`gitopsmanager/detect-cloud`](https://github.com/gitopsmanager/detect-cloud) | `main` | Detect cloud provider (AWS, Azure, GCP, a local k3s test cluster, unknown) |
 | [`actions/github-script`](https://github.com/actions/github-script) | `v7` | Used extensively for JSON parsing, templating, and ArgoCD API calls |
 | [`imranismail/setup-kustomize`](https://github.com/imranismail/setup-kustomize) | `v2` | Install kustomize for manifest builds |
 | [`actions/upload-artifact`](https://github.com/actions/upload-artifact) | `v4` | Upload templated manifests and built kustomize manifests |

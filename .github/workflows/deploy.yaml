@@ -293,7 +293,8 @@ jobs:
     - name: Detect cloud
       id: cloud
       if: ${{ inputs.delete_only == false }}
-      uses: gitopsmanager/detect-cloud@v1
+      # @main: a local k3s test cluster is known there (provider k3s).
+      uses: gitopsmanager/detect-cloud@main
       with:
         timeout-ms: 800
 
@@ -710,13 +711,56 @@ jobs:
       run: |
         echo "url=https://${{ steps.env.outputs.cluster }}-argocd-argocd-web-ui.${{ steps.env.outputs.dns_zone }}" >> $GITHUB_OUTPUT
 
+    # Argo CD's login when none was passed in. A password or token given to
+    # this workflow always wins. Without one, on a local k3s test cluster the
+    # admin password is read from the cluster's own secret store, where the
+    # cluster's setup put it: the Secret <cluster>-argocd-admin-secret in the
+    # namespace the runner names in GOM_LOCAL_SECRETS_NAMESPACE (default
+    # gom-local-secrets), through the kubeconfig the runner was given
+    # (GOM_LOCAL_KUBECONFIG). On AWS, Azure and Google Cloud nothing is looked
+    # up yet: pass ARGOCD_USERNAME and ARGOCD_PASSWORD.
+    - name: Find Argo CD's login
+      id: argocd_login
+      env:
+        GIVEN_TOKEN: ${{ inputs.argocd_auth_token }}
+        GIVEN_USER: ${{ secrets.ARGOCD_USERNAME }}
+        GIVEN_PASSWORD: ${{ secrets.ARGOCD_PASSWORD }}
+        PROVIDER: ${{ steps.cloud.outputs.provider }}
+        CLUSTER: ${{ steps.env.outputs.cluster }}
+      run: |
+        set -euo pipefail
+        if [ -n "$GIVEN_TOKEN" ] || [ -n "$GIVEN_PASSWORD" ]; then
+          echo "Argo CD's login was passed to this workflow; no store is read."
+          exit 0
+        fi
+        # The cloud is not detected for a delete; the runner's own setting says
+        # the same thing.
+        if [ "$PROVIDER" != "k3s" ] && [ "${GOM_LOCAL_CLUSTER:-}" != "true" ]; then
+          echo "No Argo CD password was passed, and on '${PROVIDER:-this runner}' none is looked up. Set the secrets ARGOCD_USERNAME and ARGOCD_PASSWORD."
+          exit 0
+        fi
+        namespace="${GOM_LOCAL_SECRETS_NAMESPACE:-gom-local-secrets}"
+        secret="$CLUSTER-argocd-admin-secret"
+        [ -n "${GOM_LOCAL_KUBECONFIG:-}" ] && [ -f "$GOM_LOCAL_KUBECONFIG" ] \
+          || { echo "::error::The runner has no kubeconfig (GOM_LOCAL_KUBECONFIG), so Argo CD's password cannot be read from the cluster."; exit 1; }
+        # Decoded twice: Kubernetes shows a Secret's value as base64, and the
+        # stored value is base64 itself, as the cloud secret stores hold it.
+        password=$(kubectl --kubeconfig "$GOM_LOCAL_KUBECONFIG" get secret "$secret" --namespace "$namespace" \
+          --output 'jsonpath={.data.data\.password}' | base64 -d | base64 -d) \
+          || { echo "::error::Could not read the Secret $secret in the namespace $namespace."; exit 1; }
+        [ -n "$password" ] || { echo "::error::The Secret $secret in the namespace $namespace has no data.password."; exit 1; }
+        echo "::add-mask::$password"
+        echo "username=${GIVEN_USER:-admin}" >> "$GITHUB_OUTPUT"
+        echo "password=$password" >> "$GITHUB_OUTPUT"
+        echo "Argo CD's password was read from the Secret $secret in the namespace $namespace."
+
     - name: Manage ArgoCD Applications
       uses: gitopsmanager/ArgoCD-Manage-Applications@v1
       with:
         argocd_url: ${{ steps.build_argo_url.outputs.url }}
         argocd_auth_token: ${{ inputs.argocd_auth_token }}
-        argocd_username:  ${{ secrets.ARGOCD_USERNAME }}
-        argocd_password: ${{ secrets.ARGOCD_PASSWORD }}
+        argocd_username: ${{ secrets.ARGOCD_USERNAME || steps.argocd_login.outputs.username }}
+        argocd_password: ${{ secrets.ARGOCD_PASSWORD || steps.argocd_login.outputs.password }}
         insecure_argo: ${{ inputs.insecure_argo }}
         argocd_ca_cert: ${{ secrets.ARGOCD_CA_CERT }}
         namespace: ${{ inputs.namespace }}
