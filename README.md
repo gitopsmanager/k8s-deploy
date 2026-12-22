@@ -349,8 +349,8 @@ jobs:
 
 | Name                                   | Required | Description |
 |----------------------------------------|----------|-------------|
-| `CONTINUOUS_DEPLOYMENT_GH_APP_ID`      | ✅        | GitHub App ID used for CD repo pushes |
-| `CONTINUOUS_DEPLOYMENT_GH_APP_PRIVATE_KEY` | ✅     | GitHub App private key |
+| `CONTINUOUS_DEPLOYMENT_GH_APP_ID`      | ✅        | GitHub App ID used for CD repo pushes. Not needed on a local k3s test cluster whose setup stored the App in the cluster's own secret store (the Secret `global-cd-repo-secret`): the deploy reads it there. |
+| `CONTINUOUS_DEPLOYMENT_GH_APP_PRIVATE_KEY` | ✅     | GitHub App private key. Not needed on such a local k3s test cluster either. |
 | `ARGOCD_CA_CERT`                       | ❌        | Leave unset when Argo CD has a public certificate (Let's Encrypt): it is checked against the runner's trusted authorities. Set it for a private authority, such as mkcert's on a local cluster: that authority's public certificate, as PEM. If it is set but did not sign Argo CD's certificate, the runner's trusted authorities are used instead. |
 | `ARGOCD_USERNAME` / `ARGOCD_PASSWORD`  | ❌        | Argo CD's login, when no `argocd_auth_token` is given. On a local k3s test cluster (a runner with `GOM_LOCAL_CLUSTER=true`) leave both unset: the admin password is read from the cluster's own secret store, the Secret `<cluster>-argocd-admin-secret` in the namespace the runner names in `GOM_LOCAL_SECRETS_NAMESPACE` (default `gom-local-secrets`). On AWS, Azure and Google Cloud they are needed. |
 
