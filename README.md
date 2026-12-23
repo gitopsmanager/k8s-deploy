@@ -338,7 +338,7 @@ jobs:
 | `argocd_auth_token` | ❌       | string  | –        | Direct ArgoCD API token |
 | `argocd_username`   | ❌       | string  | –        | ArgoCD username (basic auth fallback) |
 | `argocd_password`   | ❌       | string  | –        | ArgoCD password (basic auth fallback) |
-| `kustomize_version` | ❌       | string  | `5.0.1`  | Version of kustomize to install |
+| `kustomize_version` | ❌       | string  | `5.8.3`  | Version of kustomize to install. The default moves three times a year, with each core-stack release; set it to stay on one version |
 | `skip_status_check` | ❌       | boolean | `false`  | Skip waiting for ArgoCD sync |
 | `insecure_argo`     | ❌       | boolean | `false`  | Disable TLS verification for ArgoCD API |
 | `debug`             | ❌       | boolean | `false`  | Print copied directory structure |

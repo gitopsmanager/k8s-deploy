@@ -150,10 +150,13 @@ on:
       argocd_password:
         required: false
         type: string
+      # Bumped three times a year, with each core-stack release (February,
+      # June, October), to the version the runner image carries
+      # (KUSTOMIZE_VERSION in runner-images' images/common/versions.env).
       kustomize_version:
         required: false
         type: string
-        default: "5.0.1"
+        default: "5.8.3"
       skip_status_check:
         required: false
         default: false
