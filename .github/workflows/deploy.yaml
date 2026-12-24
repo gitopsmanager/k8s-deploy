@@ -277,6 +277,12 @@ jobs:
     # in the namespace the runner names in GOM_LOCAL_SECRETS_NAMESPACE (default
     # gom-local-secrets). When that Secret is there it is the App used, and its
     # key never goes to GitHub; when it is not, the App passed in is used.
+    # A runner in a cloud that says which (GOM_CLOUD: gcp, aws or azure) and
+    # was passed no App reads it from that cloud's secret store, where the
+    # bootstrap put it (global-cd-repo-secret; on AWS under /EKSManager/), as
+    # the runner's own identity there: GOM_SECRETS_PROJECT, GOM_SECRETS_REGION
+    # and GOM_KEY_VAULT say where, as for Argo CD's login below. An App passed
+    # in always wins over the store.
     - name: Find the CD App
       id: cd_app
       shell: bash
@@ -290,8 +296,37 @@ jobs:
           how=local
           echo "A local test cluster: the CD App is read from the cluster's secret store."
         elif [ "$HAS_APP" != "true" ]; then
-          echo "::error::The secrets CONTINUOUS_DEPLOYMENT_GH_APP_ID and CONTINUOUS_DEPLOYMENT_GH_APP_PRIVATE_KEY are required: the continuous-deployment repo is written as that GitHub App."
-          exit 1
+          # No App was passed in. A runner in a cloud may hold it in that
+          # cloud's secret store; only whether it is there is looked at here,
+          # and nothing of it is kept.
+          stored=""
+          case "${GOM_CLOUD:-}" in
+            gcp)
+              project_flags=()
+              [ -n "${GOM_SECRETS_PROJECT:-}" ] && project_flags=(--project "$GOM_SECRETS_PROJECT")
+              stored=$(gcloud secrets versions access latest --secret global-cd-repo-secret "${project_flags[@]}" 2>/dev/null || true) ;;
+            aws)
+              region_flags=()
+              [ -n "${GOM_SECRETS_REGION:-}" ] && region_flags=(--region "$GOM_SECRETS_REGION")
+              stored=$(aws secretsmanager get-secret-value --secret-id /EKSManager/global-cd-repo-secret --query SecretString --output text "${region_flags[@]}" 2>/dev/null || true) ;;
+            azure)
+              if [ -n "${GOM_KEY_VAULT:-}" ]; then
+                if ! az account show >/dev/null 2>&1; then
+                  id_flags=()
+                  [ -n "${AZURE_CLIENT_ID:-}" ] && id_flags=(--client-id "$AZURE_CLIENT_ID")
+                  az login --identity "${id_flags[@]}" --allow-no-subscriptions --output none 2>/dev/null || true
+                fi
+                stored=$(az keyvault secret show --vault-name "$GOM_KEY_VAULT" --name global-cd-repo-secret --query value --output tsv 2>/dev/null || true)
+              fi ;;
+          esac
+          if printf '%s' "$stored" | python3 -c 'import json, sys; d = json.load(sys.stdin)["data"]; sys.exit(0 if d.get("githubAppID") and d.get("githubAppPrivateKey") else 1)' 2>/dev/null; then
+            how=cloud
+            echo "A runner in ${GOM_CLOUD}: the CD App is read from that cloud's secret store (global-cd-repo-secret)."
+          else
+            echo "::error::The secrets CONTINUOUS_DEPLOYMENT_GH_APP_ID and CONTINUOUS_DEPLOYMENT_GH_APP_PRIVATE_KEY are required: the continuous-deployment repo is written as that GitHub App. (A runner in a cloud that sets GOM_CLOUD can read the App from that cloud's secret store, global-cd-repo-secret, instead: none was readable there.)"
+            exit 1
+          fi
+          unset stored
         fi
         echo "how=$how" >> "$GITHUB_OUTPUT"
 
@@ -308,38 +343,67 @@ jobs:
     # The key is kept in a file in the job's temp folder while it signs, and
     # deleted. Only the token, good for an hour and for the one repo, leaves
     # this step, masked in the log.
-    - name: Generate GitHub App token (local test cluster)
+    - name: Generate GitHub App token (local test cluster, or a cloud's secret store)
       id: generate_token_local
-      if: ${{ steps.cd_app.outputs.how == 'local' }}
+      if: ${{ steps.cd_app.outputs.how == 'local' || steps.cd_app.outputs.how == 'cloud' }}
       shell: bash
       env:
         REPOSITORY: ${{ inputs.cd_repo }}
+        HOW: ${{ steps.cd_app.outputs.how }}
       run: |
         set -euo pipefail
         [[ "$REPOSITORY" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::cd_repo '$REPOSITORY' is not a repo name."; exit 1; }
-        for tool in kubectl openssl curl python3; do
+        tools=(openssl curl python3)
+        [ "$HOW" = cloud ] || tools+=(kubectl)
+        for tool in "${tools[@]}"; do
           command -v "$tool" >/dev/null 2>&1 || { echo "::error::$tool is not on the runner."; exit 1; }
         done
-        namespace="${GOM_LOCAL_SECRETS_NAMESPACE:-gom-local-secrets}"
         secret="global-cd-repo-secret"
 
         work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/cd-app.XXXXXX")
         chmod 700 "$work"
         trap 'rm -rf "$work"' EXIT
 
-        # Decoded twice: Kubernetes shows a Secret's value as base64, and the
-        # stored value is base64 itself, as the cloud secret stores hold it.
-        read_value() {
-          kubectl --kubeconfig "$GOM_LOCAL_KUBECONFIG" get secret "$secret" --namespace "$namespace" \
-            --output "jsonpath={.data.data\.$1}" | base64 -d | base64 -d
-        }
+        if [ "$HOW" = cloud ]; then
+          # The cloud's secret store, as the runner's own identity. The stored
+          # value is held in a variable only: {"data":{"githubAppID":"<base64>",...}}.
+          case "${GOM_CLOUD:-}" in
+            gcp)
+              where="Google Secret Manager"
+              project_flags=()
+              [ -n "${GOM_SECRETS_PROJECT:-}" ] && project_flags=(--project "$GOM_SECRETS_PROJECT")
+              stored=$(gcloud secrets versions access latest --secret "$secret" "${project_flags[@]}") ;;
+            aws)
+              where="AWS Secrets Manager"
+              region_flags=()
+              [ -n "${GOM_SECRETS_REGION:-}" ] && region_flags=(--region "$GOM_SECRETS_REGION")
+              stored=$(aws secretsmanager get-secret-value --secret-id "/EKSManager/$secret" --query SecretString --output text "${region_flags[@]}") ;;
+            azure)
+              where="the Key Vault ${GOM_KEY_VAULT:-}"
+              stored=$(az keyvault secret show --vault-name "$GOM_KEY_VAULT" --name "$secret" --query value --output tsv) ;;
+            *) echo "::error::GOM_CLOUD is '${GOM_CLOUD:-}' on this runner: not gcp, aws or azure."; exit 1 ;;
+          esac
+          read_value() {
+            printf '%s' "$stored" | python3 -c 'import base64, json, sys; sys.stdout.write(base64.b64decode(json.load(sys.stdin)["data"][sys.argv[1]]).decode())' "$1"
+          }
+        else
+          namespace="${GOM_LOCAL_SECRETS_NAMESPACE:-gom-local-secrets}"
+          where="the namespace $namespace"
+          # Decoded twice: Kubernetes shows a Secret's value as base64, and the
+          # stored value is base64 itself, as the cloud secret stores hold it.
+          read_value() {
+            kubectl --kubeconfig "$GOM_LOCAL_KUBECONFIG" get secret "$secret" --namespace "$namespace" \
+              --output "jsonpath={.data.data\.$1}" | base64 -d | base64 -d
+          }
+        fi
         app_id=$(read_value githubAppID) \
-          || { echo "::error::Could not read the Secret $secret in the namespace $namespace."; exit 1; }
+          || { echo "::error::Could not read the Secret $secret in $where."; exit 1; }
         installation_id=$(read_value githubAppInstallationID || true)
         [[ "$app_id" =~ ^[0-9]+$ && "$installation_id" =~ ^[0-9]+$ ]] \
-          || { echo "::error::The Secret $secret in the namespace $namespace has no App id or installation id."; exit 1; }
+          || { echo "::error::The Secret $secret in $where has no App id or installation id."; exit 1; }
         ( umask 077; read_value githubAppPrivateKey > "$work/app.pem" )
-        [ -s "$work/app.pem" ] || { echo "::error::The Secret $secret in the namespace $namespace has no private key."; exit 1; }
+        [ -s "$work/app.pem" ] || { echo "::error::The Secret $secret in $where has no private key."; exit 1; }
+        unset stored
 
         # The App signs in with a short JWT (RS256) and asks for a token for
         # its installation, narrowed to the one repo.
@@ -367,7 +431,7 @@ jobs:
         [ -n "$token" ] || { echo "::error::GitHub's answer held no token."; exit 1; }
         echo "::add-mask::$token"
         echo "token=$token" >> "$GITHUB_OUTPUT"
-        echo "The CD repo token was made as the App in the Secret $secret, namespace $namespace."
+        echo "The CD repo token was made as the App in the Secret $secret, in $where."
 
     # One name for the token, whichever step made it. Both are masked.
     - name: The CD repo's token
@@ -825,8 +889,14 @@ jobs:
     # cluster's setup put it: the Secret <cluster>-argocd-admin-secret in the
     # namespace the runner names in GOM_LOCAL_SECRETS_NAMESPACE (default
     # gom-local-secrets), through the kubeconfig the runner was given
-    # (GOM_LOCAL_KUBECONFIG). On AWS, Azure and Google Cloud nothing is looked
-    # up yet: pass ARGOCD_USERNAME and ARGOCD_PASSWORD.
+    # (GOM_LOCAL_KUBECONFIG). On AWS, Azure and Google Cloud it is read from
+    # that cloud's secret store, where the cluster's create put it
+    # (<cluster>-argocd-admin-secret; on AWS under /EKSManager/), as the
+    # runner's own identity there. The runner may say where the store is:
+    # GOM_SECRETS_PROJECT (Google Cloud; default the runner's project),
+    # GOM_SECRETS_REGION (AWS; default the runner's region), GOM_KEY_VAULT
+    # (Azure; required, there is no default vault). When it cannot be read
+    # the step warns and goes on without it.
     - name: Find Argo CD's login
       id: argocd_login
       env:
@@ -844,7 +914,62 @@ jobs:
         # The cloud is not detected for a delete; the runner's own setting says
         # the same thing.
         if [ "$PROVIDER" != "k3s" ] && [ "${GOM_LOCAL_CLUSTER:-}" != "true" ]; then
-          echo "No Argo CD password was passed, and on '${PROVIDER:-this runner}' none is looked up. Set the secrets ARGOCD_USERNAME and ARGOCD_PASSWORD."
+          # A cloud runner reads the admin password from where the cluster's
+          # create stored it, as its own identity in that cloud. The stored
+          # value is the same on all three: {"data":{"password":"<base64>"}}.
+          # Nothing here fails the run: when it cannot be read, the step says
+          # why and goes on as it did before this lookup existed, so a setup
+          # that passes its login another way is not disturbed.
+          gave_up() {
+            echo "::warning::Argo CD's password was not passed to this workflow and could not be read from $1. $2 Or set the secrets ARGOCD_USERNAME and ARGOCD_PASSWORD."
+            exit 0
+          }
+          case "$PROVIDER" in
+            gcp)
+              store="Google Secret Manager"
+              name="$CLUSTER-argocd-admin-secret"
+              command -v gcloud >/dev/null 2>&1 || gave_up "$store" "gcloud is not on this runner."
+              project_flags=()
+              [ -n "${GOM_SECRETS_PROJECT:-}" ] && project_flags=(--project "$GOM_SECRETS_PROJECT")
+              stored=$(gcloud secrets versions access latest --secret "$name" "${project_flags[@]}" 2>/dev/null) \
+                || gave_up "$store" "The runner's service account needs roles/secretmanager.secretAccessor on the secret $name, in the shared services project (the runner's own project, or the one its GOM_SECRETS_PROJECT names)."
+              ;;
+            aws)
+              store="AWS Secrets Manager"
+              name="/EKSManager/$CLUSTER-argocd-admin-secret"
+              command -v aws >/dev/null 2>&1 || gave_up "$store" "The AWS CLI is not on this runner."
+              region_flags=()
+              [ -n "${GOM_SECRETS_REGION:-}" ] && region_flags=(--region "$GOM_SECRETS_REGION")
+              stored=$(aws secretsmanager get-secret-value --secret-id "$name" --query SecretString --output text "${region_flags[@]}" 2>/dev/null) \
+                || gave_up "$store" "The runner's role needs secretsmanager:GetSecretValue on the secret $name, in the shared services region (the runner's own, or the one its GOM_SECRETS_REGION names)."
+              ;;
+            azure)
+              store="Azure Key Vault"
+              name="$CLUSTER-argocd-admin-secret"
+              command -v az >/dev/null 2>&1 || gave_up "$store" "The Azure CLI is not on this runner."
+              [ -n "${GOM_KEY_VAULT:-}" ] || gave_up "$store" "The runner does not say which vault: set GOM_KEY_VAULT on the runner to the shared services Key Vault's name."
+              if ! az account show >/dev/null 2>&1; then
+                id_flags=()
+                [ -n "${AZURE_CLIENT_ID:-}" ] && id_flags=(--client-id "$AZURE_CLIENT_ID")
+                az login --identity "${id_flags[@]}" --allow-no-subscriptions --output none 2>/dev/null \
+                  || gave_up "$store" "The runner has no managed identity to sign in with."
+              fi
+              stored=$(az keyvault secret show --vault-name "$GOM_KEY_VAULT" --name "$name" --query value --output tsv 2>/dev/null) \
+                || gave_up "$store" "The runner's managed identity needs to read the secret $name in the vault $GOM_KEY_VAULT (Key Vault Secrets User)."
+              ;;
+            *)
+              echo "No Argo CD password was passed, and on '${PROVIDER:-this runner}' none is looked up. Set the secrets ARGOCD_USERNAME and ARGOCD_PASSWORD."
+              exit 0
+              ;;
+          esac
+          command -v python3 >/dev/null 2>&1 || gave_up "$store" "python3 is not on this runner, and it is what reads the stored value."
+          password=$(printf '%s' "$stored" | python3 -c 'import base64, json, sys; print(base64.b64decode(json.load(sys.stdin)["data"]["password"]).decode(), end="")' 2>/dev/null) \
+            && [ -n "$password" ] \
+            || gave_up "$store" "The secret $name is not in the form the cluster's create writes ({\"data\":{\"password\":\"<base64>\"}})."
+          echo "::add-mask::$password"
+          echo "username=${GIVEN_USER:-admin}" >> "$GITHUB_OUTPUT"
+          echo "password=$password" >> "$GITHUB_OUTPUT"
+          echo "Argo CD's password was read from the secret $name in $store."
           exit 0
         fi
         namespace="${GOM_LOCAL_SECRETS_NAMESPACE:-gom-local-secrets}"
